@@ -1,0 +1,408 @@
+name: scans
+
+# Shared security scans for KrzemoDEV repositories.
+# Called from each repository's CI and pinned there by commit SHA. One job, so a repository with a single
+# `ci` runner does not queue five jobs behind each other.
+#
+# Steps, each blocking:
+#   changes  - is this anything other than documentation? The caller skips build and tests when not, and its
+#              `quality-gate` job still reports, so the required check never waits on a docs-only PR.
+#   secrets  - gitleaks over the commits this event adds (PR range or push range).
+#   sast     - Semgrep CE, diff-aware on pull requests (only findings the PR introduces); ERROR and WARNING block.
+#   actions  - zizmor over .github/workflows, medium and higher.
+#   deps     - new-dependency check: every NuGet/npm package added by the change must exist, be older than
+#              `deps-min-age-days` and have some downloads (hallucinated or squatted names fail).
+#   cve      - only with input `cve: true` (callers pass it on their nightly schedule): known vulnerabilities in
+#              the dependencies as they are today. osv-scanner reads every lockfile (npm, pnpm, pub, ...);
+#              `dotnet list package --vulnerable --include-transitive` covers the solutions in
+#              `dotnet-solutions`. High or Critical blocks. Not run on pull requests: an advisory published
+#              tonight must not block an unrelated change, it must reach the nightly alert.
+# All SARIF reports go to the artifact named in output `sarif-artifact`; the caller feeds them to the
+# SonarQube analysis (`sonar.sarifReportPaths`) so they show up on the dashboard next to Sonar's own issues.
+#
+# Scanner images are pinned by digest: a moved tag must not change what runs here.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON array of runner labels.
+        type: string
+        default: '["self-hosted","linux","x64","ci"]'
+      docs-paths:
+        description: >-
+          Extended regex (grep -E) of paths that count as documentation. A change made only of these paths
+          sets output `code` to false.
+        type: string
+        default: '^(docs/|\.ai/|\.claude/|\.cursor/|plans/)|\.md$'
+      code-paths:
+        description: Extended regex of paths that always count as code, even when `docs-paths` matches them.
+        type: string
+        default: ''
+      semgrep-config:
+        description: Semgrep rule packs, space separated.
+        type: string
+        default: p/default
+      deps-allow:
+        description: Package names exempt from the new-dependency check, one per line.
+        type: string
+        default: ''
+      deps-min-age-days:
+        type: number
+        default: 14
+      cve:
+        description: Re-scan current dependencies for known vulnerabilities (nightly).
+        type: boolean
+        default: false
+      dotnet-solutions:
+        description: Space-separated .sln/.slnx paths for the .NET part of the CVE re-scan.
+        type: string
+        default: ''
+    outputs:
+      code:
+        description: "'true' when the change touches anything other than documentation."
+        value: ${{ jobs.scans.outputs.code }}
+      sarif-artifact:
+        value: ${{ jobs.scans.outputs.sarif-artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  scans:
+    name: security scans
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      sarif-artifact: qg-sarif
+    env:
+      GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+      ZIZMOR_IMAGE: ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+      SEMGREP_IMAGE: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+      OSV_IMAGE: ghcr.io/google/osv-scanner:v2.8.1@sha256:d643fe87a1690564aad3675d994a2b602b03ac8284f54ee832b2222d0c0c2612
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" ;;
+            push) [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ] && base="$PUSH_BEFORE" ;;
+          esac
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=""; fi
+          # Diff against the merge base, so commits that landed on the target branch meanwhile are not counted.
+          [ -n "$base" ] && base=$(git merge-base "$base" HEAD)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "Range: ${base:-<none, full scan>}..$(git rev-parse HEAD)"
+          mkdir -p qg-sarif
+
+      - name: changes
+        id: changes
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+          DOCS: ${{ inputs.docs-paths }}
+          CODE: ${{ inputs.code-paths }}
+        run: |
+          if [ -z "$BASE" ]; then echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git diff --name-only "$BASE" HEAD > qg-changed.txt
+          code=false
+          if grep -Evq "$DOCS" qg-changed.txt; then code=true; fi
+          if [ -n "$CODE" ] && grep -Eq "$CODE" qg-changed.txt; then code=true; fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "$(wc -l < qg-changed.txt) changed files, code=$code"
+
+      - name: secrets (gitleaks)
+        id: secrets
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          common=(--redact --no-banner --report-format sarif --report-path /repo/qg-sarif/gitleaks.sarif --exit-code 1)
+          run() { docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo" "$GITLEAKS_IMAGE" "$@"; }
+          rc=0
+          if [ -n "$BASE" ]; then run git /repo --log-opts="$BASE..HEAD" "${common[@]}" || rc=$?
+          else run dir /repo "${common[@]}" || rc=$?; fi
+          # Paths inside the container start with /repo; Sonar and the annotations need them repository-relative.
+          if [ -s qg-sarif/gitleaks.sarif ]; then
+            jq 'walk(if type == "object" and (.uri | type) == "string" then .uri |= sub("^(file://)?/repo/"; "") else . end)' \
+              qg-sarif/gitleaks.sarif > qg-sarif/g.tmp && mv qg-sarif/g.tmp qg-sarif/gitleaks.sarif
+          fi
+          exit "$rc"
+
+      - name: sast (semgrep)
+        id: sast
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+          CONFIGS: ${{ inputs.semgrep-config }}
+        run: |
+          args=(scan --metrics off --disable-version-check --sarif --output /src/qg-sarif/semgrep.sarif)
+          for c in $CONFIGS; do args+=(--config "$c"); done
+          [ -n "$BASE" ] && args+=(--baseline-commit "$BASE")
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            sh -c 'git config --global --add safe.directory /src && semgrep "$@"' semgrep "${args[@]}"
+          # Findings silenced in the source (`nosemgrep`) stay in the SARIF with `suppressions`; drop them so
+          # neither this step nor the Sonar import counts them.
+          jq '.runs[].results |= map(select((.suppressions // []) == []))' qg-sarif/semgrep.sarif > qg-sarif/s.tmp \
+            && mv qg-sarif/s.tmp qg-sarif/semgrep.sarif
+          # Semgrep writes the severity on the rule (defaultConfiguration.level), not on each result.
+          blocking='.runs[] | (.tool.driver.rules | map({(.id): .defaultConfiguration.level}) | add // {}) as $lvl | .results[] | select((.suppressions // []) == []) | select((.level // $lvl[.ruleId]) as $l | $l == "error" or $l == "warning")'
+          errors=$(jq "[$blocking] | length" qg-sarif/semgrep.sarif)
+          total=$(jq '[.runs[].results[]] | length' qg-sarif/semgrep.sarif)
+          echo "semgrep: $total finding(s), $errors at ERROR or WARNING (blocking)" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r "$blocking"' | "::error file=\(.locations[0].physicalLocation.artifactLocation.uri),line=\(.locations[0].physicalLocation.region.startLine)::\(.ruleId)"' qg-sarif/semgrep.sarif
+          [ "$errors" -eq 0 ]
+
+      - name: actions (zizmor)
+        id: actions
+        continue-on-error: true
+        run: |
+          [ -d .github/workflows ] || { echo "no workflows"; exit 0; }
+          rc=0
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro" "$ZIZMOR_IMAGE" \
+            --offline --min-severity medium --format sarif /repo/.github/workflows > qg-sarif/zizmor.raw || rc=$?
+          jq 'walk(if type == "object" and (.uri | type) == "string" then .uri |= sub("^(file://)?/repo/"; "") else . end)' \
+            qg-sarif/zizmor.raw > qg-sarif/zizmor.sarif && rm qg-sarif/zizmor.raw
+          n=$(jq '[.runs[].results[]] | length' qg-sarif/zizmor.sarif)
+          echo "zizmor: $n finding(s) at medium or higher (exit $rc)" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r '.runs[].results[] | "::error file=\(.locations[0].physicalLocation.artifactLocation.uri),line=\(.locations[0].physicalLocation.region.startLine)::zizmor \(.ruleId): \(.message.text)"' qg-sarif/zizmor.sarif
+          [ "$n" -eq 0 ]
+
+      - name: deps (new dependencies)
+        id: deps
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+          ALLOW: ${{ inputs.deps-allow }}
+          MIN_AGE_DAYS: ${{ inputs.deps-min-age-days }}
+        run: |
+          [ -n "$BASE" ] || { echo "no base, nothing to compare"; exit 0; }
+          python3 - <<'PY'
+          import datetime, gzip, json, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+          base = os.environ["BASE"]
+          allow = {a.strip().lower() for a in os.environ.get("ALLOW", "").splitlines() if a.strip()}
+          min_age = datetime.timedelta(days=int(os.environ["MIN_AGE_DAYS"]))
+          now = datetime.datetime.now(datetime.timezone.utc)
+
+          def git(*a):
+              return subprocess.run(["git", *a], capture_output=True, text=True).stdout
+
+          def show(rev, path):
+              r = subprocess.run(["git", "show", f"{rev}:{path}"], capture_output=True, text=True)
+              return r.stdout if r.returncode == 0 else ""
+
+          changed = git("diff", "--name-only", base, "HEAD").splitlines()
+          nuget_re = re.compile(r'<Package(?:Reference|Version)\b[^>]*\bInclude="([^"]+)"', re.I)
+
+          def nuget(text):
+              return {m.lower() for m in nuget_re.findall(text)}
+
+          def tools(text):
+              try:
+                  return {k.lower() for k in (json.loads(text or "{}").get("tools") or {})}
+              except ValueError:
+                  return set()
+
+          def nuget_file(path):
+              p = path.lower()
+              return p.endswith((".csproj", ".fsproj", ".props", ".targets")) or p.endswith("dotnet-tools.json")
+
+          def nuget_names(rev, path):
+              text = show(rev, path)
+              return tools(text) if path.lower().endswith("dotnet-tools.json") else nuget(text)
+
+          def npm(text):
+              try:
+                  j = json.loads(text or "{}")
+              except ValueError:
+                  return set()
+              names = set()
+              for k in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+                  names |= set((j.get(k) or {}).keys())
+              return names
+
+          added = []  # (ecosystem, name, file)
+          for f in changed:
+              low = f.lower()
+              if nuget_file(f):
+                  for n in sorted(nuget_names("HEAD", f) - nuget_names(base, f)):
+                      added.append(("nuget", n, f))
+              elif low.endswith("package.json") and "node_modules/" not in low:
+                  for n in sorted(npm(show("HEAD", f)) - npm(show(base, f))):
+                      added.append(("npm", n, f))
+
+          # A package moved between files of the same repo is not new.
+          def everywhere(rev, eco):
+              files = git("ls-tree", "-r", "--name-only", rev).splitlines()
+              out = set()
+              for p in files:
+                  pl = p.lower()
+                  if eco == "nuget" and nuget_file(p):
+                      out |= nuget_names(rev, p)
+                  if eco == "npm" and pl.endswith("package.json") and "node_modules/" not in pl:
+                      out |= npm(show(rev, p))
+              return out
+          known = {e: everywhere(base, e) for e in {a[0] for a in added}}
+          added = [a for a in added if a[1] not in known[a[0]] and a[1].lower() not in allow]
+
+          def get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "krzemodev-quality-gate"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      body = r.read()
+                  # NuGet's registration5-gz hive is served gzip-compressed regardless of Accept-Encoding.
+                  return json.loads(gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body)
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          def iso(s):
+              return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          failures, lines = [], []
+          for eco, name, f in added:
+              problem = None
+              if eco == "nuget":
+                  q = get("https://azuresearch-usnc.nuget.org/query?" + urllib.parse.urlencode({"q": f"packageid:{name}", "prerelease": "true"}))
+                  data = (q or {}).get("data") or []
+                  if not data:
+                      problem = "does not exist on nuget.org"
+                  else:
+                      d = data[0]
+                      downloads = d.get("totalDownloads", 0)
+                      reg = get(f"https://api.nuget.org/v3/registration5-gz-semver2/{name}/index.json")
+                      first = None
+                      if reg:
+                          pages = reg.get("items", [])
+                          if pages:
+                              p0 = pages[0]
+                              items = p0.get("items") or (get(p0["@id"]) or {}).get("items", [])
+                              if items:
+                                  first = iso(items[0]["catalogEntry"]["published"])
+                      info = f"{downloads} downloads" + (f", first published {first:%Y-%m-%d}" if first else "")
+                      if downloads < 1000:
+                          problem = f"only {info}"
+                      elif first and first.year > 1900 and now - first < min_age:
+                          problem = f"too new ({info})"
+                      lines.append(f"- nuget `{name}` ({f}): {info}")
+              else:
+                  meta = get("https://registry.npmjs.org/" + urllib.parse.quote(name, safe="@"))
+                  if not meta:
+                      problem = "does not exist on npmjs.org"
+                  else:
+                      created = iso(meta["time"]["created"])
+                      dl = get("https://api.npmjs.org/downloads/point/last-month/" + urllib.parse.quote(name, safe="@")) or {}
+                      downloads = dl.get("downloads", 0)
+                      info = f"{downloads} downloads last month, created {created:%Y-%m-%d}"
+                      if now - created < min_age:
+                          problem = f"too new ({info})"
+                      elif downloads < 500:
+                          problem = f"only {info}"
+                      lines.append(f"- npm `{name}` ({f}): {info}")
+              if problem:
+                  failures.append(f"{eco} package `{name}` added in {f}: {problem}")
+                  print(f"::error file={f}::new dependency {name}: {problem} (allow it with input deps-allow if intended)")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"### New dependencies: {len(added)}\n" + "\n".join(lines) + "\n")
+              for x in failures:
+                  s.write(f"- **blocked:** {x}\n")
+          print(f"{len(added)} new package(s), {len(failures)} blocked")
+          sys.exit(1 if failures else 0)
+          PY
+
+      - name: Set up .NET for the CVE re-scan (global.json)
+        if: inputs.cve && inputs.dotnet-solutions != '' && hashFiles('global.json') != ''
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Set up .NET for the CVE re-scan
+        if: inputs.cve && inputs.dotnet-solutions != '' && hashFiles('global.json') == ''
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: cve (known vulnerabilities, nightly)
+        id: cve
+        if: inputs.cve
+        continue-on-error: true
+        env:
+          SOLUTIONS: ${{ inputs.dotnet-solutions }}
+        run: |
+          blocking=0
+          {
+            echo "### Known vulnerabilities (High or Critical block)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Lockfiles of every ecosystem osv-scanner knows. Exit 1 means "vulnerabilities found", >1 an error.
+          rc=0
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src:ro" "$OSV_IMAGE" \
+            scan source -r --format json /src > qg-osv.json 2> qg-osv.err || rc=$?
+          if [ "$rc" -gt 1 ]; then cat qg-osv.err; echo "::error::osv-scanner failed ($rc)"; blocking=1; fi
+          if [ -s qg-osv.json ]; then
+            # One line per vulnerable package: max CVSS of its groups.
+            jq -r '.results[]? | .source.path as $f | .packages[]? |
+              ([.groups[]?.max_severity | select(. != "" and . != null) | tonumber] | max // 0) as $s |
+              "\($s)\t\(.package.ecosystem)\t\(.package.name)@\(.package.version)\t\($f | sub("^/src/"; ""))"' qg-osv.json \
+              | sort -rn > qg-osv.tsv
+            high=$(awk -F'\t' '$1 >= 7' qg-osv.tsv | wc -l)
+            echo "- lockfiles: $(wc -l < qg-osv.tsv) vulnerable package(s), $high High or Critical" >> "$GITHUB_STEP_SUMMARY"
+            awk -F'\t' '$1 >= 7 {printf "  - CVSS %s %s %s (%s)\n", $1, $2, $3, $4}' qg-osv.tsv | head -40 >> "$GITHUB_STEP_SUMMARY"
+            awk -F'\t' '$1 >= 7 {printf "::error file=%s::CVSS %s %s %s\n", $4, $1, $2, $3}' qg-osv.tsv | head -40
+            [ "$high" -eq 0 ] || blocking=1
+          fi
+
+          for sln in $SOLUTIONS; do
+            dotnet restore "$sln" > /dev/null
+            dotnet list "$sln" package --vulnerable --include-transitive --format json > qg-nuget.json
+            jq -r '[.projects[]?.frameworks[]? | (.topLevelPackages // []) + (.transitivePackages // []) | .[] |
+              select(any(.vulnerabilities[]?; .severity == "High" or .severity == "Critical")) |
+              "\(.id)@\(.resolvedVersion) " + ([.vulnerabilities[].advisoryurl] | join(" "))] | unique | .[]' qg-nuget.json > qg-nuget.txt
+            n=$(wc -l < qg-nuget.txt)
+            echo "- $sln: $n NuGet package(s) with a High or Critical advisory" >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/  - /' qg-nuget.txt >> "$GITHUB_STEP_SUMMARY"
+            sed "s|^|::error file=$sln::NuGet High/Critical advisory: |" qg-nuget.txt
+            [ "$n" -eq 0 ] || blocking=1
+          done
+          exit "$blocking"
+
+      - name: Upload SARIF
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qg-sarif
+          path: qg-sarif
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verdict
+        env:
+          SECRETS: ${{ steps.secrets.outcome }}
+          SAST: ${{ steps.sast.outcome }}
+          ACTIONS: ${{ steps.actions.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+          CVE: ${{ steps.cve.outcome }}
+        run: |
+          {
+            echo "| scan | result |"; echo "|---|---|"
+            echo "| secrets (gitleaks) | $SECRETS |"
+            echo "| sast (semgrep) | $SAST |"
+            echo "| actions (zizmor) | $ACTIONS |"
+            echo "| deps (new dependencies) | $DEPS |"
+            echo "| cve (nightly) | ${CVE:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in "$SECRETS" "$SAST" "$ACTIONS" "$DEPS"; do [ "$r" = success ] || exit 1; done
+          [ "$CVE" = failure ] && exit 1
+          exit 0

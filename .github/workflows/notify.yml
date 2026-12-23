@@ -1,0 +1,48 @@
+name: notify
+
+# Telegram alert for a failed nightly run.
+# Callers run it only on `schedule` and only when their `quality-gate` job did not succeed.
+# The bot token comes in as a secret, never as an input.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '["self-hosted","linux","x64","ci"]'
+      result:
+        description: Result of the caller's quality-gate job.
+        type: string
+        required: true
+      chat-id:
+        type: string
+        required: true
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  telegram:
+    name: Telegram alert
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - name: Send
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ inputs.chat-id }}
+          RESULT: ${{ inputs.result }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          text=$(printf '🔴 Nightly quality gate: %s\nRepo: %s (%s)\nWhat failed and why: job summary\n%s' "$RESULT" "$REPO" "$BRANCH" "$URL")
+          # The token goes through a file, so it never appears on a command line (ps, xtrace).
+          umask 077; printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TOKEN" > "$RUNNER_TEMP/tg.cfg"
+          code=$(curl -s -o "$RUNNER_TEMP/tg.out" -w '%{http_code}' -K "$RUNNER_TEMP/tg.cfg" \
+            --data-urlencode "chat_id=$CHAT" --data-urlencode "text=$text" --data-urlencode "disable_web_page_preview=true")
+          rm -f "$RUNNER_TEMP/tg.cfg"
+          jq -c '{ok, description}' "$RUNNER_TEMP/tg.out"
+          [ "$code" = 200 ]
