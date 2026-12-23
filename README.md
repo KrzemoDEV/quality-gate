@@ -33,7 +33,8 @@ Run the nightly variant on `schedule` (and `workflow_dispatch`) with `cve: true`
 ## Exceptions
 
 - Semgrep: `// nosemgrep: <rule-id> -- <reason>` on the line, or `.semgrepignore`.
-- gitleaks: fingerprint in `.gitleaksignore`.
+- gitleaks: fingerprint in `.gitleaksignore`; synthetic credentials in test fixtures: `.gitleaks.toml` extending the
+  default config with an `[[allowlists]]` entry limited by `targetRules` and `paths` (e.g. `^(/repo/)?tests/`).
 - osv-scanner: `[[IgnoredVulns]]` with `ignoreUntil` and `reason` in `osv-scanner.toml`.
 - New dependency younger than the minimum age: input `deps-allow`.
 
