@@ -346,11 +346,14 @@ jobs:
             echo "### Known vulnerabilities (High or Critical block)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Lockfiles of every ecosystem osv-scanner knows. Exit 1 means "vulnerabilities found", >1 an error.
+          # Lockfiles of every ecosystem osv-scanner knows. Exit 1 means "vulnerabilities found", 128 with
+          # "No package sources found" means the tree has no lockfile (nothing to scan), anything else >1 an error.
           rc=0
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src:ro" "$OSV_IMAGE" \
             scan source -r --format json /src > qg-osv.json 2> qg-osv.err || rc=$?
-          if [ "$rc" -gt 1 ]; then cat qg-osv.err; echo "::error::osv-scanner failed ($rc)"; blocking=1; fi
+          if [ "$rc" -eq 128 ] && grep -q "No package sources found" qg-osv.err; then
+            echo "- lockfiles: none found" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$rc" -gt 1 ]; then cat qg-osv.err; echo "::error::osv-scanner failed ($rc)"; blocking=1; fi
           if [ -s qg-osv.json ]; then
             # One line per vulnerable package: max CVSS of its groups.
             jq -r '.results[]? | .source.path as $f | .packages[]? |
