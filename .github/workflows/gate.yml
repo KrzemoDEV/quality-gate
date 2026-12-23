@@ -1,0 +1,144 @@
+name: gate
+
+# The whole gate for a repository that has no .NET build to wrap:
+# shared scans -> SonarQube CLI analysis (optional) -> verdict -> Telegram alert on a failed nightly.
+# A caller needs one job:
+#
+#   jobs:
+#     gate:
+#       uses: KrzemoDEV/quality-gate/.github/workflows/gate.yml@<sha>
+#       with: { sonar-project-key: krzemodev_<repo> }
+#       secrets: { SONAR_TOKEN: ..., TELEGRAM_BOT_TOKEN: ... }   # explicitly, never `inherit`
+#
+# The required check is "gate / quality-gate". Repositories with a .NET build call scans.yml directly and wrap
+# their build in dotnet-sonarscanner instead.
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '["self-hosted","linux","x64","ci"]'
+      sonar:
+        description: Run the SonarQube analysis. Off where the runner cannot reach the SonarQube server.
+        type: boolean
+        default: true
+      sonar-project-key:
+        type: string
+        default: ''
+      sonar-host-url:
+        type: string
+        default: ''
+      sonar-exclusions:
+        type: string
+        default: '**/node_modules/**,**/dist/**,**/build/**,**/.astro/**,**/.expo/**,**/coverage/**,qg-sarif/**,.sonar-cache/**'
+      docs-paths:
+        type: string
+        default: '^(docs/|\.ai/|\.claude/|\.cursor/|plans/)|\.md$'
+      code-paths:
+        type: string
+        default: ''
+      deps-allow:
+        type: string
+        default: ''
+      chat-id:
+        description: Telegram chat for the nightly alert; empty disables the alert.
+        type: string
+        default: ''
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  scans:
+    uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@72b17db6b17b3ab0e8ff495e1229ca5154425631
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      docs-paths: ${{ inputs.docs-paths }}
+      code-paths: ${{ inputs.code-paths }}
+      deps-allow: ${{ inputs.deps-allow }}
+      cve: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+
+  sonar:
+    name: SonarQube
+    needs: scans
+    if: ${{ !cancelled() && inputs.sonar && needs.scans.outputs.code == 'true' }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    env:
+      SCANNER_IMAGE: sonarsource/sonar-scanner-cli:12.5.0.4351_8.5.0@sha256:8bb84373f00346f9a579adb7ccb2999f8cd050ab7167fa9ae08a16069de03c84
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history: Sonar needs blame and the target branch to tell a pull request's new lines.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.scans.outputs.sarif-artifact }}
+          path: qg-sarif
+        continue-on-error: true
+
+      - name: Analysis (waits for the quality gate)
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ inputs.sonar-host-url }}
+          KEY: ${{ inputs.sonar-project-key }}
+          EXCLUSIONS: ${{ inputs.sonar-exclusions }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.head_ref }}
+          PR_BASE: ${{ github.base_ref }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          [ -n "$KEY" ] && [ -n "$SONAR_HOST_URL" ] && [ -n "$SONAR_TOKEN" ] || { echo "::error::sonar-project-key, sonar-host-url and SONAR_TOKEN are required"; exit 1; }
+          args=(-Dsonar.projectKey="$KEY" -Dsonar.sources=. -Dsonar.exclusions="$EXCLUSIONS"
+            -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=600 -Dsonar.scm.provider=git)
+          if [ "$EVENT" = pull_request ]; then
+            args+=(-Dsonar.pullrequest.key="$PR_NUMBER" -Dsonar.pullrequest.branch="$PR_HEAD" -Dsonar.pullrequest.base="$PR_BASE")
+          else
+            args+=(-Dsonar.branch.name="$BRANCH")
+          fi
+          sarif=$(find qg-sarif -name '*.sarif' -size +0 2>/dev/null | paste -sd, -)
+          [ -n "$sarif" ] && args+=(-Dsonar.sarifReportPaths="$sarif")
+          docker run --rm --user "$(id -u):$(id -g)" -e SONAR_HOST_URL -e SONAR_TOKEN \
+            -e SONAR_USER_HOME=/usr/src/.sonar-cache -v "$PWD:/usr/src" -w /usr/src \
+            "$SCANNER_IMAGE" "${args[@]}"
+
+  quality-gate:
+    name: quality-gate
+    needs: [scans, sonar]
+    if: always()
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - name: Verdict
+        env:
+          SCANS: ${{ needs.scans.result }}
+          SONAR: ${{ needs.sonar.result }}
+          CODE: ${{ needs.scans.outputs.code }}
+          WANT_SONAR: ${{ inputs.sonar }}
+        run: |
+          echo "scans=$SCANS sonar=$SONAR code=$CODE"
+          [ "$SCANS" = success ] || { echo "::error::security scans: $SCANS"; exit 1; }
+          if [ "$CODE" = true ] && [ "$WANT_SONAR" = true ]; then
+            [ "$SONAR" = success ] || { echo "::error::SonarQube: $SONAR"; exit 1; }
+          fi
+
+  alert:
+    needs: quality-gate
+    if: ${{ always() && inputs.chat-id != '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.quality-gate.result != 'success' }}
+    uses: KrzemoDEV/quality-gate/.github/workflows/notify.yml@72b17db6b17b3ab0e8ff495e1229ca5154425631
+    with:
+      runs-on: ${{ inputs.runs-on }}
+      result: ${{ needs.quality-gate.result }}
+      chat-id: ${{ inputs.chat-id }}
+    secrets:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
