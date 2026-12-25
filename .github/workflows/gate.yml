@@ -56,7 +56,7 @@ permissions:
 
 jobs:
   scans:
-    uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@a6d1b4b939e13100ce37225596ad635c1d581269
+    uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@f9d332187f21109a2b47b843553657a774392c6a
     with:
       runs-on: ${{ inputs.runs-on }}
       docs-paths: ${{ inputs.docs-paths }}
@@ -135,7 +135,7 @@ jobs:
   alert:
     needs: quality-gate
     if: ${{ always() && inputs.chat-id != '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.quality-gate.result != 'success' }}
-    uses: KrzemoDEV/quality-gate/.github/workflows/notify.yml@a6d1b4b939e13100ce37225596ad635c1d581269
+    uses: KrzemoDEV/quality-gate/.github/workflows/notify.yml@f9d332187f21109a2b47b843553657a774392c6a
     with:
       runs-on: ${{ inputs.runs-on }}
       result: ${{ needs.quality-gate.result }}
