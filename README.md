@@ -17,7 +17,7 @@ branch or tag alone.
 Releases are tags `vMAJOR.MINOR.PATCH` on `main` (tags cannot be moved or deleted). Callers pin the tagged commit:
 
 ```yaml
-uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@<sha> # v1.0.0
+uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@<sha> # v1.1.0
 ```
 
 Dependabot (`package-ecosystem: github-actions`) reads the comment and opens a pull request when a newer tag exists;
@@ -31,7 +31,7 @@ Before tagging, `gate.yml` must call `scans.yml` and `notify.yml` at a commit wh
 ```yaml
 jobs:
   gate:
-    uses: KrzemoDEV/quality-gate/.github/workflows/gate.yml@<sha> # v1.0.0
+    uses: KrzemoDEV/quality-gate/.github/workflows/gate.yml@<sha> # v1.1.0
     with:
       sonar-project-key: krzemodev_<repo>   # or `sonar: false`
       chat-id: ${{ vars.TELEGRAM_CHAT_ID }}
