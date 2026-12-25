@@ -1,0 +1,16 @@
+# Keeps the third-party action pins of these workflows current. The workflows' own references to this repository
+# (gate.yml -> scans.yml/notify.yml) are bumped by hand before a release, see README "Versions".
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 14
+    ignore:
+      - dependency-name: "KrzemoDEV/quality-gate*"
+    groups:
+      actions:
+        patterns: ["*"]

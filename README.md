@@ -9,14 +9,29 @@ check per pull request, plus a nightly re-scan.
 | `.github/workflows/gate.yml` | The whole gate for a repository without a .NET build: `scans.yml`, optional SonarQube CLI analysis, a verdict job `quality-gate`, and the nightly alert. |
 | `.github/workflows/notify.yml` | Telegram message for a failed nightly run. |
 
-Scanner images are pinned by digest. Pin these workflows by commit SHA, never by branch or tag.
+Scanner images are pinned by digest. Pin these workflows by commit SHA with the release tag as a comment, never by
+branch or tag alone.
+
+## Versions
+
+Releases are tags `vMAJOR.MINOR.PATCH` on `main` (tags cannot be moved or deleted). Callers pin the tagged commit:
+
+```yaml
+uses: KrzemoDEV/quality-gate/.github/workflows/scans.yml@<sha> # v1.0.0
+```
+
+Dependabot (`package-ecosystem: github-actions`) reads the comment and opens a pull request when a newer tag exists;
+the pull request runs the gate like any other. Major = an input or required secret changed or a new check blocks;
+minor = new optional input or rule; patch = fix.
+
+Before tagging, `gate.yml` must call `scans.yml` and `notify.yml` at a commit whose copies equal the ones on `main`.
 
 ## Use
 
 ```yaml
 jobs:
   gate:
-    uses: KrzemoDEV/quality-gate/.github/workflows/gate.yml@<sha>
+    uses: KrzemoDEV/quality-gate/.github/workflows/gate.yml@<sha> # v1.0.0
     with:
       sonar-project-key: krzemodev_<repo>   # or `sonar: false`
       chat-id: ${{ vars.TELEGRAM_CHAT_ID }}
