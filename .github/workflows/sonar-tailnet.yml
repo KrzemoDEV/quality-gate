@@ -111,8 +111,7 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
           audience: ${{ secrets.TS_OIDC_AUDIENCE }}
           tags: ${{ inputs.tailnet-tags }}
-          # The SonarQube host sits behind the subnet router.
-          args: --accept-routes
+          # The action accepts subnet routes itself (the SonarQube host sits behind the subnet router).
           use-cache: 'false'
 
       - name: SonarQube is reachable
