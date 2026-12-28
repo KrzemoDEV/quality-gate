@@ -47,7 +47,7 @@ on:
         required: true
       sonar-exclusions:
         type: string
-        default: '**/node_modules/**,**/dist/**,**/build/**,**/.astro/**,**/.expo/**,**/coverage/**,qg-sarif/**,qg-coverage/**,.sonar-cache/**'
+        default: '**/node_modules/**,**/dist/**,**/build/**,**/.astro/**,**/.expo/**,**/coverage/**,qg-sarif/**,qg-coverage/**,.sonar-cache/**,.scannerwork/**'
       sonar-args:
         description: Extra scanner properties, one `-Dkey=value` per line.
         type: string
@@ -137,7 +137,9 @@ jobs:
           PR_BASE: ${{ github.base_ref }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          args=(-Dsonar.projectKey="$KEY" -Dsonar.sources=. -Dsonar.exclusions="$EXCLUSIONS"
+          # The image defaults the base directory to /usr/src; the workspace is mounted at its own path.
+          args=(-Dsonar.projectKey="$KEY" -Dsonar.projectBaseDir="$PWD" -Dsonar.working.directory="$PWD/.scannerwork"
+            -Dsonar.sources=. -Dsonar.exclusions="$EXCLUSIONS"
             -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=600 -Dsonar.scm.provider=git)
           if [ "$EVENT" = pull_request ]; then
             args+=(-Dsonar.pullrequest.key="$PR_NUMBER" -Dsonar.pullrequest.branch="$PR_HEAD" -Dsonar.pullrequest.base="$PR_BASE")
