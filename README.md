@@ -7,6 +7,7 @@ check per pull request, plus a nightly re-scan.
 |---|---|
 | `.github/workflows/scans.yml` | gitleaks (commits the event adds), Semgrep CE (diff-aware on pull requests, ERROR and WARNING block), zizmor over workflows (medium+), new-dependency check (added NuGet/npm packages must exist, be old enough and have downloads). With `cve: true`: osv-scanner over all lockfiles and `dotnet list package --vulnerable` (High/Critical block). Writes SARIF for SonarQube import. |
 | `.github/workflows/gate.yml` | The whole gate for a repository without a .NET build: `scans.yml`, optional SonarQube CLI analysis, a verdict job `quality-gate`, and the nightly alert. |
+| `.github/workflows/sonar-tailnet.yml` | SonarQube CLI analysis from a GitHub-hosted runner (public repositories): the runner joins the tailnet as an ephemeral tagged node through workload identity federation (GitHub OIDC, no stored key) for this job only; imports SARIF and coverage artifacts of the same run. |
 | `.github/workflows/notify.yml` | Telegram message for a failed nightly run. |
 
 Scanner images are pinned by digest. Pin these workflows by commit SHA with the release tag as a comment, never by
@@ -44,6 +45,11 @@ Make `gate / quality-gate` the required status check. Repositories with a .NET b
 and wrap their build in `dotnet-sonarscanner`; their own `quality-gate` job is the required check.
 
 Run the nightly variant on `schedule` (and `workflow_dispatch`) with `cve: true`.
+
+A public repository composes `scans.yml` (`runs-on: '["ubuntu-latest"]'`), `sonar-tailnet.yml` and its own
+`quality-gate` verdict job; the usage is in the header of `sonar-tailnet.yml`. The calling job needs
+`permissions: { contents: read, id-token: write }`. Skip it for pull requests from forks and from Dependabot:
+GitHub gives them no OIDC token.
 
 ## Exceptions
 
