@@ -12,6 +12,10 @@ name: scans
 #   actions  - zizmor over .github/workflows, medium and higher.
 #   deps     - new-dependency check: every NuGet/npm package added by the change must exist, be older than
 #              `deps-min-age-days` and have some downloads (hallucinated or squatted names fail).
+#   vulns    - known vulnerabilities the change brings in: osv-scanner reads every lockfile the change touches at
+#              the base and at HEAD; a package version with a High or Critical advisory that only HEAD has (a new
+#              package, a bump, a new transitive dependency) blocks. Packages the change does not touch are left
+#              to the nightly `cve` step. Runs on pull requests and pushes, not with `cve: true`.
 #   cve      - only with input `cve: true` (callers pass it on their nightly schedule): known vulnerabilities in
 #              the dependencies as they are today. osv-scanner reads every lockfile (npm, pnpm, pub, ...);
 #              `dotnet list package --vulnerable --include-transitive` covers the solutions in
@@ -322,6 +326,63 @@ jobs:
           sys.exit(1 if failures else 0)
           PY
 
+      - name: vulns (dependencies the change brings in)
+        id: vulns
+        if: ${{ !inputs.cve && steps.range.outputs.base != '' }}
+        continue-on-error: true
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          # Lockfiles added or modified by the change, by the exact names osv-scanner recognises with -L.
+          # NuGet without packages.lock.json is not covered here; `dotnet restore` reports those (NuGetAudit).
+          lock='(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|pubspec\.lock|packages\.lock\.json|Cargo\.lock|go\.mod|poetry\.lock|uv\.lock|Pipfile\.lock|pdm\.lock|requirements\.txt|Gemfile\.lock|composer\.lock|mix\.lock|gradle\.lockfile)$'
+          git diff --name-only --diff-filter=AMR "$BASE" HEAD | grep -E "$lock" > qg-lockfiles.txt || true
+          if [ ! -s qg-lockfiles.txt ]; then echo "vulns: no lockfile changed" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+
+          # The base versions of those lockfiles (and the osv-scanner.toml next to each) in a separate tree with
+          # the same paths, so both scans report the same source paths.
+          base_tree="$RUNNER_TEMP/qg-vulns-base"
+          rm -rf "$base_tree" && mkdir -p "$base_tree"
+          head_args=() base_args=()
+          while IFS= read -r f; do
+            head_args+=(-L "/src/$f")
+            git cat-file -e "$BASE:$f" 2>/dev/null || continue
+            mkdir -p "$base_tree/$(dirname "$f")"
+            git show "$BASE:$f" > "$base_tree/$f"
+            cfg="$(dirname "$f")/osv-scanner.toml"
+            if git cat-file -e "$BASE:$cfg" 2>/dev/null; then git show "$BASE:$cfg" > "$base_tree/$cfg"; fi
+            base_args+=(-L "/src/$f")
+          done < qg-lockfiles.txt
+
+          # One line per vulnerable package: lockfile, name@version, ecosystem, max CVSS, advisory IDs.
+          scan() {
+            local tree=$1 out=$2 rc=0
+            shift 2
+            docker run --rm --user "$(id -u):$(id -g)" -v "$tree:/src:ro" "$OSV_IMAGE" \
+              scan source --format json "$@" > "$out.json" 2> "$out.err" || rc=$?
+            if [ "$rc" -gt 1 ]; then cat "$out.err"; echo "::error::osv-scanner failed ($rc)"; return 1; fi
+            jq -r '.results[]? | (.source.path | sub("^/src/"; "")) as $f | .packages[]? |
+              ([.groups[]?.max_severity | select(. != "" and . != null) | tonumber] | max // 0) as $s |
+              "\($f)\t\(.package.name)@\(.package.version)\t\(.package.ecosystem)\t\($s)\t\([.groups[]?.ids[0]] | join(" "))"' \
+              "$out.json" > "$out.tsv"
+          }
+          scan "$PWD" qg-vulns-head "${head_args[@]}"
+          : > qg-vulns-base.tsv
+          if [ "${#base_args[@]}" -gt 0 ]; then scan "$base_tree" qg-vulns-base "${base_args[@]}"; fi
+          rm -rf "$base_tree"
+
+          awk -F'\t' -v base=qg-vulns-base.tsv '
+            BEGIN { while ((getline l < base) > 0) { split(l, a, "\t"); seen[a[1] FS a[2]] = 1 } }
+            !(($1 FS $2) in seen)' qg-vulns-head.tsv | sort -t$'\t' -k4,4rn > qg-vulns-new.tsv
+          high=$(awk -F'\t' '$4 >= 7' qg-vulns-new.tsv | wc -l)
+          {
+            echo "### Vulnerable packages this change brings in (High or Critical block)"
+            echo "- lockfiles changed: $(wc -l < qg-lockfiles.txt); vulnerable package versions new in them: $(wc -l < qg-vulns-new.tsv), $high High or Critical"
+            awk -F'\t' '{printf "  - CVSS %s %s %s (%s): %s\n", $4, $3, $2, $1, $5}' qg-vulns-new.tsv | head -40
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          awk -F'\t' '$4 >= 7 {printf "::error file=%s::CVSS %s %s %s comes with this change: %s\n", $1, $4, $3, $2, $5}' qg-vulns-new.tsv | head -40
+          [ "$high" -eq 0 ]
+
       - name: Set up .NET for the CVE re-scan (global.json)
         if: inputs.cve && inputs.dotnet-solutions != '' && hashFiles('global.json') != ''
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -396,6 +457,7 @@ jobs:
           SAST: ${{ steps.sast.outcome }}
           ACTIONS: ${{ steps.actions.outcome }}
           DEPS: ${{ steps.deps.outcome }}
+          VULNS: ${{ steps.vulns.outcome }}
           CVE: ${{ steps.cve.outcome }}
         run: |
           {
@@ -404,8 +466,10 @@ jobs:
             echo "| sast (semgrep) | $SAST |"
             echo "| actions (zizmor) | $ACTIONS |"
             echo "| deps (new dependencies) | $DEPS |"
+            echo "| vulns (brought in by the change) | ${VULNS:-skipped} |"
             echo "| cve (nightly) | ${CVE:-skipped} |"
           } >> "$GITHUB_STEP_SUMMARY"
           for r in "$SECRETS" "$SAST" "$ACTIONS" "$DEPS"; do [ "$r" = success ] || exit 1; done
+          [ "$VULNS" = failure ] && exit 1
           [ "$CVE" = failure ] && exit 1
           exit 0
