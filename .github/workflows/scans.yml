@@ -340,8 +340,9 @@ jobs:
           if [ ! -s qg-lockfiles.txt ]; then echo "vulns: no lockfile changed" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
 
           # The base versions of those lockfiles (and the osv-scanner.toml next to each) in a separate tree with
-          # the same paths, so both scans report the same source paths.
-          base_tree="$RUNNER_TEMP/qg-vulns-base"
+          # the same paths, so both scans report the same source paths. Inside the workspace like the other
+          # scanner mounts, which the Docker host of a containerised runner can see.
+          base_tree="$PWD/qg-vulns-base"
           rm -rf "$base_tree" && mkdir -p "$base_tree"
           head_args=() base_args=()
           while IFS= read -r f; do
