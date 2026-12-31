@@ -5,7 +5,8 @@ check per pull request, plus a nightly re-scan.
 
 | Workflow | What it does |
 |---|---|
-| `.github/workflows/scans.yml` | gitleaks (commits the event adds), Semgrep CE (diff-aware on pull requests, ERROR and WARNING block), zizmor over workflows (medium+), new-dependency check (added NuGet/npm packages must exist, be old enough and have downloads). With `cve: true`: osv-scanner over all lockfiles and `dotnet list package --vulnerable` (High/Critical block). Writes SARIF for SonarQube import. |
+| `.github/workflows/scans.yml` | gitleaks (commits the event adds), Semgrep CE (diff-aware on pull requests, ERROR and WARNING block), zizmor over workflows (medium+), new-dependency check (added NuGet/npm packages must exist, be old enough and have downloads), vulnerable dependencies the change brings in (osv-scanner over the lockfiles it touches, base vs HEAD; High/Critical block). With `cve: true`: osv-scanner over all lockfiles and `dotnet list package --vulnerable` (High/Critical block). Writes SARIF for SonarQube import. |
+| `.github/workflows/mutation.yml` | Stryker.NET per test project (`stryker-config.json` sets the break threshold). Pull requests and pushes: only the targets the change touches, `--since` the merge base (or the previous head), so the threshold applies to the changed files. Schedule and manual runs: every target in full. |
 | `.github/workflows/gate.yml` | The whole gate for a repository without a .NET build: `scans.yml`, optional SonarQube CLI analysis, a verdict job `quality-gate`, and the nightly alert. |
 | `.github/workflows/sonar-tailnet.yml` | SonarQube CLI analysis from a GitHub-hosted runner (public repositories): the runner joins the tailnet as an ephemeral tagged node through workload identity federation (GitHub OIDC, no stored key) for this job only; imports SARIF and coverage artifacts of the same run. |
 | `.github/workflows/notify.yml` | Telegram message for a failed nightly run. |
@@ -45,6 +46,10 @@ Make `gate / quality-gate` the required status check. Repositories with a .NET b
 and wrap their build in `dotnet-sonarscanner`; their own `quality-gate` job is the required check.
 
 Run the nightly variant on `schedule` (and `workflow_dispatch`) with `cve: true`.
+
+A .NET repository with mutation testing calls `mutation.yml` from CI (its verdict job accepts `success` and
+`skipped`) and from the nightly workflow, with the same `solution` and `targets`; the usage is in the header of
+`mutation.yml`.
 
 A public repository composes `scans.yml` (`runs-on: '["ubuntu-latest"]'`), `sonar-tailnet.yml` and its own
 `quality-gate` verdict job; the usage is in the header of `sonar-tailnet.yml`. The calling job needs

@@ -1,0 +1,167 @@
+name: mutation
+
+# Stryker.NET mutation testing for KrzemoDEV .NET repositories.
+# Each target is a test project directory with a stryker-config.json that names the mutated project (`project`)
+# and the thresholds (`thresholds.break` fails the job). The repository's tool manifest provides dotnet-stryker.
+#
+# On a pull request (and a push) only the targets whose mutated project or test project has changed C# files run,
+# each with `--since:<merge base>` (push: the previous head): Stryker mutates only the files the change touched
+# (plus code covered by changed tests), and the break threshold applies to those mutants. Untested new code fails
+# here instead of in the nightly run. On schedule and workflow_dispatch every target runs in full.
+#
+# Use, in CI (pull requests) and in the nightly workflow (full run), with the same inputs:
+#   mutation:
+#     uses: KrzemoDEV/quality-gate/.github/workflows/mutation.yml@<sha> # vX.Y.Z
+#     with:
+#       solution: App.sln
+#       targets: '["tests/App.BuildingBlocks.Tests", "tests/Modules/Orders/App.Orders.UnitTests"]'
+# The caller's verdict job accepts `success` and `skipped` (no target touched by the change).
+
+on:
+  workflow_call:
+    inputs:
+      solution:
+        description: Solution restored before Stryker runs.
+        type: string
+        required: true
+      targets:
+        description: JSON array of test project directories, each with a stryker-config.json.
+        type: string
+        required: true
+      runs-on:
+        description: JSON array of runner labels for the Stryker jobs (one target at a time).
+        type: string
+        default: '["self-hosted","linux","x64","ci-heavy"]'
+      plan-runs-on:
+        description: JSON array of runner labels for the short job that picks the targets.
+        type: string
+        default: '["self-hosted","linux","x64","ci"]'
+      timeout-minutes:
+        description: Time limit of one target.
+        type: number
+        default: 90
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ${{ fromJSON(inputs.plan-runs-on) }}
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      since: ${{ steps.plan.outputs.since }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Targets
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          jq -r '.[]' <<< "$TARGETS" > qg-targets.txt
+          while IFS= read -r t; do
+            [ -f "$t/stryker-config.json" ] || { echo "::error::$t/stryker-config.json not found"; exit 1; }
+          done < qg-targets.txt
+          base=""
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" ;;
+            push) [ "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ] && base="$PUSH_BEFORE" ;;
+          esac
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=""; fi
+          if [ -z "$base" ]; then
+            echo "since=" >> "$GITHUB_OUTPUT"
+            echo "targets=$(jq -c . <<< "$TARGETS")" >> "$GITHUB_OUTPUT"
+            echo "Full run: $(paste -sd' ' qg-targets.txt)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          base=$(git merge-base "$base" HEAD)
+          git diff --name-only "$base" HEAD -- '*.cs' > qg-cs.txt
+          : > qg-selected.txt
+          while IFS= read -r t; do
+            project=$(jq -r '."stryker-config".project // empty' "$t/stryker-config.json")
+            [ -n "$project" ] || { echo "::error file=$t/stryker-config.json::stryker-config.project is not set"; exit 1; }
+            csproj=$(git ls-files -- "$project" "*/$project" | head -n 1)
+            [ -n "$csproj" ] || { echo "::error file=$t/stryker-config.json::project $project not found"; exit 1; }
+            dir=$(dirname "$csproj")
+            if awk -v a="$dir/" -v b="$t/" 'index($0, a) == 1 || index($0, b) == 1 { found = 1 } END { exit !found }' qg-cs.txt; then
+              echo "$t" >> qg-selected.txt
+            fi
+          done < qg-targets.txt
+          echo "since=$base" >> "$GITHUB_OUTPUT"
+          echo "targets=$(jq -R . qg-selected.txt | jq -cs .)" >> "$GITHUB_OUTPUT"
+          {
+            echo "$EVENT: $(wc -l < qg-cs.txt) changed C# file(s) since ${base:0:12}."
+            if [ -s qg-selected.txt ]; then echo "Targets: $(paste -sd' ' qg-selected.txt)"; else echo "No target touched."; fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  stryker:
+    name: stryker (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.targets != '[]'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # --since needs the merge base in the local history.
+          fetch-depth: ${{ needs.plan.outputs.since != '' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Set up .NET (global.json)
+        if: hashFiles('global.json') != ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Set up .NET
+        if: hashFiles('global.json') == ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        env:
+          SOLUTION: ${{ inputs.solution }}
+        run: dotnet restore "$SOLUTION" && dotnet tool restore
+
+      - name: Stryker
+        working-directory: ${{ matrix.target }}
+        env:
+          SINCE: ${{ needs.plan.outputs.since }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -o pipefail
+          args=(--output "$GITHUB_WORKSPACE/StrykerOutput")
+          [ -n "$SINCE" ] && args+=("--since:$SINCE")
+          rc=0
+          dotnet tool run dotnet-stryker -- "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/stryker.log" || rc=$?
+          score=$(grep -oE 'final mutation score is [0-9.]+ ?%' "$RUNNER_TEMP/stryker.log" | grep -oE '[0-9.]+ ?%' | tail -n 1 || true)
+          if [ -z "$score" ] && grep -q 'unable to calculate a mutation score' "$RUNNER_TEMP/stryker.log"; then score="no mutants in the changed code"; fi
+          echo "- \`$TARGET\`${SINCE:+ (changed files)}: ${score:-no score} (exit $rc)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stryker-${{ strategy.job-index }}
+          path: StrykerOutput
+          if-no-files-found: ignore
+          retention-days: 14
